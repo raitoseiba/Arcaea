@@ -6,6 +6,7 @@ with open("songs.json", "r", encoding="utf-8") as f:
     SONGS_DATA = json.load(f)
 
 user_packs = {}
+user_names = {}
 last_battle_date = {}
 current_battle = {}
 user_stats = {}
@@ -27,7 +28,8 @@ async def daily_song():
     pool = [s for p in target for s in SONGS_DATA[p]]
     song = random.choice(pool)
     current_battle[ch.id] = {"song": song, "scores": {}}
-    await ch.send(f"🕛 **本日の自動課題曲**\n対象: `{', '.join(target)}`\n🎵 **{song}**\n※プレイ後に `!score 点数` で勝敗判定！")
+    p_names = ", ".join(user_names.values()) if user_names else "未登録（Arcaeaのみ）"
+    await ch.send(f"🕛 **本日の自動課題曲**\n対象メンバー: {p_names}\n対象パック: `{', '.join(target)}`\n🎵 **{song}**\n※プレイ後に各自 `!score 点数` → 全員揃ったら `!result` で順位発表！")
 
 @bot.event
 async def on_ready():
@@ -45,35 +47,49 @@ async def setpack(ctx, *, text: str):
         await ctx.send(f"有効なパック名を指定してください:\n`{', '.join(SONGS_DATA.keys())}`")
         return
     user_packs[ctx.author.id] = set(sel)
+    user_names[ctx.author.id] = ctx.author.display_name
     await ctx.send(f"{ctx.author.display_name} の所持パックを登録: `{', '.join(sel)}`")
 
 @bot.command()
-async def battle(ctx, arg1: str = None, *members: discord.Member):
+async def battle(ctx, lv: str = None):
     today = datetime.datetime.now(JST).strftime("%Y-%m-%d")
     if last_battle_date.get(ctx.author.id) == today:
         await ctx.send(f"⏳ 本日の `!battle` は使用済みです（`!resetbattle` でリセット可）")
         return
-    lv = None
-    extra = list(members)
-    if arg1:
-        if arg1.startswith("<@") and arg1.endswith(">"):
-            m = ctx.guild.get_member(int(arg1.strip("<@!>")))
-            if m: extra.insert(0, m)
+
+    # 登録済みメンバー全員を対象にする（未登録なら実行者のみArcaea）
+    if user_packs:
+        all_packs = list(user_packs.values())
+        if ctx.author.id not in user_packs:
+            all_packs.append({"Arcaea"})
+            names_list = list(user_names.values()) + [ctx.author.display_name]
         else:
-            lv = arg1.strip()
-    common = set.intersection(*[user_packs.get(p.id, {"Arcaea"}) for p in [ctx.author] + extra])
+            names_list = list(user_names.values())
+        common = set.intersection(*all_packs)
+    else:
+        common = {"Arcaea"}
+        names_list = [ctx.author.display_name]
+
     if not common:
-        await ctx.send("共通する所持パックがありません。")
+        await ctx.send("登録済みメンバー全員に共通する所持パックがありません。")
         return
-    pool = [s for p in common for s in SONGS_DATA[p] if not lv or s.endswith(f" {lv}]")]
+
+    pool = [s for p in common for s in SONGS_DATA[p] if not lv or s.endswith(f" {lv.strip()}]")]
     if not pool:
-        await ctx.send(f"Lv `{lv}` の対象曲がありません。")
+        await ctx.send(f"共通パック内に Lv `{lv}` の対象曲がありません。")
         return
+
     sel = random.choice(pool)
     last_battle_date[ctx.author.id] = today
     current_battle[ctx.channel.id] = {"song": sel, "scores": {}}
-    info = f"（Lv **{lv}** 限定）" if lv else ""
-    await ctx.send(f"⚔️ **対戦課題曲** {info}\n対象: `{', '.join(common)}`\n🎵 **{sel}**\n※プレイ後に `!score 点数` で勝敗判定！")
+    info = f"（Lv **{lv.strip()}** 限定）" if lv else ""
+    await ctx.send(
+        f"⚔️ **同時対戦課題曲** {info}\n"
+        f"参加メンバー: {', '.join(names_list)}\n"
+        f"対象パック: `{', '.join(common)}`\n"
+        f"🎵 **{sel}**\n"
+        f"※プレイ後に各自 `!score 点数` → 全員揃ったら `!result` で結果発表！"
+    )
 
 @bot.command()
 async def score(ctx, pts: int):
@@ -82,20 +98,33 @@ async def score(ctx, pts: int):
         await ctx.send("進行中の課題曲がありません。先に `!battle` を打ってください。")
         return
     bd["scores"][ctx.author.id] = (ctx.author.display_name, pts)
-    await ctx.send(f"📝 {ctx.author.display_name} のスコア **{pts:,}** を記録しました！")
-    if len(bd["scores"]) >= 2:
-        res = sorted(bd["scores"].items(), key=lambda x: x[1][1], reverse=True)
-        w_id, (w_name, w_pts) = res[0]
-        l_id, (l_name, l_pts) = res[1]
-        for uid, _ in res: user_stats.setdefault(uid, {"w": 0, "l": 0, "d": 0})
-        if w_pts == l_pts:
-            for uid, _ in res: user_stats[uid]["d"] += 1
-            await ctx.send(f"🤝 **引き分け！** 両者 **{w_pts:,}** 点！")
+    cnt = len(bd["scores"])
+    await ctx.send(f"📝 {ctx.author.display_name} のスコア **{pts:,}** を記録しました！（現在 **{cnt}人** 提出済み / 全員揃ったら `!result`）")
+
+@bot.command()
+async def result(ctx):
+    bd = current_battle.get(ctx.channel.id)
+    if not bd or len(bd["scores"]) < 2:
+        await ctx.send("結果発表には2人以上の `!score` 提出が必要です。")
+        return
+    res = sorted(bd["scores"].items(), key=lambda x: x[1][1], reverse=True)
+    top_pts = res[0][1][1]
+    lines = [f"🏆 **対戦結果発表**（課題曲: `{bd['song']}`）"]
+    medals = ["🥇 1位", "🥈 2位", "🥉 3位"]
+    for idx, (uid, (name, pts)) in enumerate(res):
+        user_stats.setdefault(uid, {"w": 0, "l": 0, "d": 0})
+        rank_label = medals[idx] if idx < 3 else f"🏅 {idx + 1}位"
+        diff_str = "（TOP）" if idx == 0 else f"（1位との差: -{top_pts - pts:,}）"
+        lines.append(f"{rank_label}: **{name}** — **{pts:,}** 点 {diff_str}")
+        if pts == top_pts:
+            if len(res) > 1 and res[1][1][1] == top_pts:
+                user_stats[uid]["d"] += 1
+            else:
+                user_stats[uid]["w"] += 1
         else:
-            user_stats[w_id]["w"] += 1
-            user_stats[l_id]["l"] += 1
-            await ctx.send(f"🏆 **勝者: {w_name}**（**{w_pts:,}** 点）\n🥈 2位: {l_name}（{l_pts:,} 点 / 差: **+{w_pts - l_pts:,}**）")
-        current_battle.pop(ctx.channel.id, None)
+            user_stats[uid]["l"] += 1
+    await ctx.send("\n".join(lines))
+    current_battle.pop(ctx.channel.id, None)
 
 @bot.command()
 async def record(ctx, member: discord.Member = None):
@@ -106,22 +135,4 @@ async def record(ctx, member: discord.Member = None):
         return
     tot = st["w"] + st["l"] + st["d"]
     rate = (st["w"] / tot * 100) if tot > 0 else 0
-    await ctx.send(f"📊 **{t.display_name} の戦績**: **{st['w']}勝 {st['l']}敗 {st['d']}分**（勝率 {rate:.1f}%）")
-
-@bot.command()
-async def resetbattle(ctx):
-    last_battle_date.pop(ctx.author.id, None)
-    await ctx.send(f"🔄 {ctx.author.display_name} の本日の選曲制限をリセットしました。")
-
-async def handle(req): return web.Response(text="Bot is running!")
-
-async def main():
-    app = web.Application()
-    app.router.add_get("/", handle)
-    runner = web.AppRunner(app)
-    await runner.setup()
-    await web.TCPSite(runner, "0.0.0.0", int(os.environ.get("PORT", 8080))).start()
-    await bot.start(os.environ["DISCORD_TOKEN"])
-
-asyncio.run(main())
-
+    awai
